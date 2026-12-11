@@ -7,6 +7,7 @@ from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import InviteToChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.types import InputPeerUser
 
 from config import API_HASH, API_ID
 
@@ -173,14 +174,40 @@ async def add_members_batch(
 
             attempts += 1
             try:
-                ref = item.get("username") or item.get("id")
-                user_entity = await client.get_input_entity(ref)
+                username = item.get("username")
+                uid = item.get("id")
+                acc_hash = item.get("access_hash")
+
+                if username:
+                    user_entity = await client.get_input_entity(username)
+                elif uid and acc_hash:
+                    peer = InputPeerUser(int(uid), int(acc_hash))
+                    user_entity = await client.get_entity(peer)
+                else:
+                    failed += 1
+                    continue
+
                 await client(InviteToChannelRequest(channel=target_entity, users=[user_entity]))
                 added += 1
                 await asyncio.sleep(random.uniform(min_delay, max_delay))
 
             except errors.UserPrivacyRestrictedError:
                 privacy_skipped += 1
+                await asyncio.sleep(1.0)
+
+            except errors.PeerFloodError:
+                flood_waits += 1
+                failed += 1
+                if on_log:
+                    await on_log(
+                        f"🛑 <b>PeerFloodError</b> on target <code>{target_group}</code>: account limited. Stopping batch safely."
+                    )
+                break
+
+            except errors.UserChannelsTooMuchError:
+                failed += 1
+                if on_log:
+                    await on_log(f"ℹ️ User <code>{item.get('id')}</code> already in too many channels/groups.")
                 await asyncio.sleep(1.0)
 
             except errors.FloodWaitError as e:
