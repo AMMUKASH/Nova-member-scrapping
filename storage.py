@@ -11,13 +11,16 @@ from config import (
     MAX_DELAY_SEC,
     MIN_DELAY_SEC,
     OWNER_ID,
-    SESSIONS_DIR,
     STATE_FILE,
 )
 
 
 def _today_key() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _default_state() -> dict[str, Any]:
@@ -39,16 +42,31 @@ def _default_state() -> dict[str, Any]:
             "date": _today_key(),
             "added_today": 0,
             "attempts_today": 0,
+            "privacy_skipped_today": 0,
+            "failed_today": 0,
+        },
+        "total_stats": {
+            "total_scraped": 0,
+            "total_added": 0,
+            "total_attempts": 0,
+            "total_privacy_skipped": 0,
+            "total_flood_waits": 0,
+            "total_failed": 0,
+            "last_scrape_source": "None",
+            "last_scrape_count": 0,
+            "last_scrape_time": "Never",
+            "last_add_target": "None",
+            "last_add_count": 0,
+            "last_add_time": "Never",
         },
     }
 
 
 class BotStorage:
-    def __init__(self, state_path: str = STATE_FILE, sessions_dir: str = SESSIONS_DIR):
+    def __init__(self, state_path: str = STATE_FILE):
         self.state_path = state_path
-        self.sessions_dir = sessions_dir
-        os.makedirs(DATA_DIR, exist_ok=True)
-        os.makedirs(self.sessions_dir, exist_ok=True)
+        folder = os.path.dirname(self.state_path) or DATA_DIR
+        os.makedirs(folder, exist_ok=True)
         self.data = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -66,6 +84,7 @@ class BotStorage:
         base.update({k: v for k, v in loaded.items() if k in base})
         base["settings"] = {**base["settings"], **loaded.get("settings", {})}
         base["daily_stats"] = {**base["daily_stats"], **loaded.get("daily_stats", {})}
+        base["total_stats"] = {**base["total_stats"], **loaded.get("total_stats", {})}
         self._rollover_day(base)
         return base
 
@@ -76,16 +95,19 @@ class BotStorage:
                 "date": today,
                 "added_today": 0,
                 "attempts_today": 0,
+                "privacy_skipped_today": 0,
+                "failed_today": 0,
             }
             for acc in state.get("accounts", []):
                 acc["added_today"] = 0
                 acc["attempts_today"] = 0
+                acc["privacy_skipped_today"] = 0
 
     def _save_raw(self, payload: dict[str, Any]) -> None:
-        tmp_path = f"{self.state_path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        tmp = f"{self.state_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, self.state_path)
+        os.replace(tmp, self.state_path)
 
     def save(self) -> None:
         self._rollover_day(self.data)
@@ -115,19 +137,62 @@ class BotStorage:
         self.save()
         return True
 
-    def add_account_record(self, phone: str, string_session: str | None = None, active: bool = True) -> dict[str, Any]:
+    def add_account_record(
+        self,
+        phone: str,
+        string_session: str | None = None,
+        active: bool = True,
+        account_label: str = "",
+        tg_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        cleaned_phone = phone.strip()
+        for existing in self.data["accounts"]:
+            if existing["phone"] == cleaned_phone:
+                existing["string_session"] = (
+                    string_session.strip() if string_session else existing.get("string_session")
+                )
+                existing["active"] = active
+                existing["label"] = account_label or existing.get("label", "")
+                existing["tg_user_id"] = tg_user_id or existing.get("tg_user_id")
+                existing["logged_in_at"] = _now_utc()
+                self.save()
+                return existing
+
         acc_id = f"acc_{len(self.data['accounts']) + 1}_{secrets.token_hex(2)}"
         record = {
             "id": acc_id,
-            "phone": phone.strip(),
+            "phone": cleaned_phone,
+            "label": account_label,
+            "tg_user_id": tg_user_id,
+            "logged_in_at": _now_utc(),
             "string_session": string_session.strip() if string_session else None,
             "active": active,
             "added_today": 0,
             "attempts_today": 0,
+            "privacy_skipped_today": 0,
+            "total_added": 0,
+            "total_attempts": 0,
+            "total_privacy_skipped": 0,
         }
         self.data["accounts"].append(record)
         self.save()
         return record
+
+    def toggle_account_active(self, acc_id: str) -> dict[str, Any] | None:
+        for acc in self.data["accounts"]:
+            if acc["id"] == acc_id:
+                acc["active"] = not acc.get("active", True)
+                self.save()
+                return acc
+        return None
+
+    def delete_account(self, acc_id: str) -> bool:
+        before = len(self.data["accounts"])
+        self.data["accounts"] = [a for a in self.data["accounts"] if a["id"] != acc_id]
+        if len(self.data["accounts"]) != before:
+            self.save()
+            return True
+        return False
 
     def add_target_link(self, link: str) -> bool:
         cleaned = link.strip()
@@ -137,8 +202,12 @@ class BotStorage:
             return True
         return False
 
-    def set_scraped_members(self, members: list[dict[str, Any]]) -> None:
+    def set_scraped_members(self, members: list[dict[str, Any]], source_group: str = "") -> None:
         self.data["scraped_members"] = members
+        self.data["total_stats"]["total_scraped"] += len(members)
+        self.data["total_stats"]["last_scrape_source"] = source_group or "Unknown"
+        self.data["total_stats"]["last_scrape_count"] = len(members)
+        self.data["total_stats"]["last_scrape_time"] = _now_utc()
         self.save()
 
     def create_redeem_code(self, code: str | None = None) -> str:
@@ -160,14 +229,40 @@ class BotStorage:
         self.save()
         return True, "Code redeemed! Access granted."
 
-    def record_add_outcome(self, account_id: str | None, added: int, attempted: int) -> None:
+    def record_add_outcome(
+        self,
+        account_id: str | None,
+        target_group: str,
+        added: int,
+        attempted: int,
+        privacy_skipped: int,
+        flood_waits: int,
+        failed: int,
+    ) -> None:
         self._rollover_day(self.data)
         self.data["daily_stats"]["added_today"] += added
         self.data["daily_stats"]["attempts_today"] += attempted
+        self.data["daily_stats"]["privacy_skipped_today"] += privacy_skipped
+        self.data["daily_stats"]["failed_today"] += failed
+
+        ts = self.data["total_stats"]
+        ts["total_added"] += added
+        ts["total_attempts"] += attempted
+        ts["total_privacy_skipped"] += privacy_skipped
+        ts["total_flood_waits"] += flood_waits
+        ts["total_failed"] += failed
+        ts["last_add_target"] = target_group
+        ts["last_add_count"] = added
+        ts["last_add_time"] = _now_utc()
+
         if account_id:
             for acc in self.data["accounts"]:
                 if acc["id"] == account_id:
-                    acc["added_today"] += added
-                    acc["attempts_today"] += attempted
+                    acc["added_today"] = acc.get("added_today", 0) + added
+                    acc["attempts_today"] = acc.get("attempts_today", 0) + attempted
+                    acc["privacy_skipped_today"] = acc.get("privacy_skipped_today", 0) + privacy_skipped
+                    acc["total_added"] = acc.get("total_added", 0) + added
+                    acc["total_attempts"] = acc.get("total_attempts", 0) + attempted
+                    acc["total_privacy_skipped"] = acc.get("total_privacy_skipped", 0) + privacy_skipped
                     break
         self.save()
