@@ -1,33 +1,19 @@
 services:
   - type: web
-    name: novasrpbot
+    name: nova-member-scrapping
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     envVars:
       - key: BOT_TOKEN
-        value: 9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
       - key: OWNER_ID
-        value: "8724182918"
+        sync: false
       - key: LOG_CHANNEL_ID
-        value: "-1003941797782"
-      - key: START_IMG_URL
-        value: https://files.catbox.moe/yu0yhe.jpg
+        sync: false
       - key: PORT
-        value: "10000"
-      - key: HEALTH_URL
-        sync: false
-
-  - type: cron
-    name: novasrpbot-cron
-    runtime: python
-    schedule: "*/10 * * * *"
-    buildCommand: pip install -r requirements.txt
-    startCommand: python cron_ping.py
-    envVars:
-      - key: BOT_TOKEN
-        value: 9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg
-      - key: LOG_CHANNEL_ID
-        value: "-1003941797782"
-      - key: HEALTH_URL
-        sync: false
+        value: 8080
