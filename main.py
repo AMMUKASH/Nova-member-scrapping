@@ -25,6 +25,7 @@ from config import (
     UPDATE_CHANNEL_USERNAME,
     to_small_caps,
 )
+from health_server import start_health_server
 from storage import BotStorage
 
 logging.basicConfig(
@@ -568,8 +569,24 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+async def _on_startup(application: Application) -> None:
+    application.bot_data["health_runner"] = await start_health_server()
+
+
+async def _on_shutdown(application: Application) -> None:
+    runner = application.bot_data.get("health_runner")
+    if runner:
+        await runner.cleanup()
+
+
 def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(_on_startup)
+        .post_shutdown(_on_shutdown)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
