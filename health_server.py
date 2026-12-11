@@ -1,20 +1,28 @@
-import asyncio
 import os
-from aiohttp import web
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-async def _health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "service": "NovaSrpBot"})
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/health"):
+            body = b'{"status":"ok","service":"NovaSrpBot"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, format, *args):
+        return
 
 
-async def start_health_server(port: int | None = None) -> web.AppRunner:
+def start_health_server(port: int | None = None):
     resolved_port = int(port or os.getenv("PORT", "10000"))
-    app = web.Application()
-    app.router.add_get("/", _health_handler)
-    app.router.add_get("/health", _health_handler)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", resolved_port)
-    await site.start()
-    return runner
+    server = ThreadingHTTPServer(("0.0.0.0", resolved_port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
