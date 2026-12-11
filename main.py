@@ -1,13 +1,7 @@
 import asyncio
-import json
 import logging
-import os
-import random
-import secrets
-import threading
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus, ParseMode
@@ -20,34 +14,31 @@ from telegram.ext import (
     filters,
 )
 
-print("[BOOT] Initializing NovaSrpBot...", flush=True)
-
-# ---------------- CONFIG ---------------- #
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg").strip()
-BOT_USERNAME = os.getenv("BOT_USERNAME", "NovaSrpBot").lstrip("@").strip()
-BOT_LINK = os.getenv("BOT_LINK", f"https://t.me/{BOT_USERNAME}").strip()
-
-UPDATE_CHANNEL_URL = os.getenv("UPDATE_CHANNEL_URL", "https://t.me/NovaBot_Update").strip()
-UPDATE_CHANNEL_USERNAME = os.getenv("UPDATE_CHANNEL_USERNAME", "NovaBot_Update").lstrip("@").strip()
-SUPPORT_CHAT_URL = os.getenv("SUPPORT_CHAT_URL", "https://t.me/+C7gu3hgdX3ljNTZh").strip()
-OWNER_USERNAME = os.getenv("OWNER_USERNAME", "@CoderNova").strip()
-OWNER_ID = int(os.getenv("OWNER_ID", "8724182918"))
-
-LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "-1003941797782"))
-START_IMG_URL = os.getenv("START_IMG_URL", "https://files.catbox.moe/yu0yhe.jpg").strip()
-
-API_ID = int(os.getenv("API_ID", "0") or "0")
-API_HASH = os.getenv("API_HASH", "").strip()
-
-DEFAULT_DAILY_LIMIT = int(os.getenv("DEFAULT_DAILY_LIMIT", "50"))
-DEFAULT_MAX_ATTEMPTS = int(os.getenv("DEFAULT_MAX_ATTEMPTS", "120"))
-MIN_DELAY_SEC = float(os.getenv("MIN_DELAY_SEC", "3.0"))
-MAX_DELAY_SEC = float(os.getenv("MAX_DELAY_SEC", "5.0"))
-
-PORT = int(os.getenv("PORT", "10000"))
-DATA_DIR = os.getenv("DATA_DIR", "data")
-STATE_FILE = os.path.join(DATA_DIR, "bot_state.json")
+from config import (
+    API_HASH,
+    API_ID,
+    BOT_LINK,
+    BOT_TOKEN,
+    BOT_USERNAME,
+    LOG_CHANNEL_ID,
+    OWNER_USERNAME,
+    PORT,
+    START_IMG_URL,
+    SUPPORT_CHAT_URL,
+    UPDATE_CHANNEL_URL,
+    UPDATE_CHANNEL_USERNAME,
+    to_small_caps,
+)
+from health_server import start_health_server
+from storage import BotStorage
+from telethon_engine import (
+    add_members_batch,
+    cancel_login_session,
+    scrape_group_members,
+    send_login_otp,
+    submit_login_otp,
+    submit_login_password,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -55,334 +46,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("NovaSrpBot")
 
-
-def to_small_caps(text: str) -> str:
-    mapping = {
-        "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ꜰ",
-        "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
-        "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ǫ", "r": "ʀ",
-        "s": "s", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "x",
-        "y": "ʏ", "z": "ᴢ",
-    }
-    return "".join(mapping.get(ch.lower(), ch) for ch in text)
+storage = BotStorage()
+ADD_LOCK = asyncio.Lock()
+LOGIN_SESSIONS: dict[int, dict[str, Any]] = {}
 
 
 def sc(text: str) -> str:
     return to_small_caps(text)
 
 
-# ---------------- HEALTH SERVER ---------------- #
-
-
-class _HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path in ("/", "/health"):
-            body = b'{"status":"ok","service":"NovaSrpBot"}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def log_message(self, format: str, *args) -> None:
-        return
-
-
-def start_health_server(port: int) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    print(f"[HEALTH] Listening on 0.0.0.0:{port}", flush=True)
-    return server
-
-
-# ---------------- STORAGE ---------------- #
-
-
-def _today_key() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _default_state() -> dict[str, Any]:
-    return {
-        "users": [],
-        "sudo_users": [],
-        "accounts": [],
-        "target_links": [],
-        "scraped_members": [],
-        "redeem_codes": {},
-        "settings": {
-            "daily_limit": DEFAULT_DAILY_LIMIT,
-            "max_attempts": DEFAULT_MAX_ATTEMPTS,
-            "min_delay": MIN_DELAY_SEC,
-            "max_delay": MAX_DELAY_SEC,
-            "logs_enabled": True,
-        },
-        "daily_stats": {
-            "date": _today_key(),
-            "added_today": 0,
-            "attempts_today": 0,
-        },
-    }
-
-
-class BotStorage:
-    def __init__(self, state_path: str = STATE_FILE):
-        self.state_path = state_path
-        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
-        self.data = self._load()
-
-    def _load(self) -> dict[str, Any]:
-        if not os.path.exists(self.state_path):
-            initial = _default_state()
-            self._save_raw(initial)
-            return initial
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            loaded = _default_state()
-
-        base = _default_state()
-        base.update({k: v for k, v in loaded.items() if k in base})
-        base["settings"] = {**base["settings"], **loaded.get("settings", {})}
-        base["daily_stats"] = {**base["daily_stats"], **loaded.get("daily_stats", {})}
-        self._rollover_day(base)
-        return base
-
-    def _rollover_day(self, state: dict[str, Any]) -> None:
-        today = _today_key()
-        if state["daily_stats"].get("date") != today:
-            state["daily_stats"] = {
-                "date": today,
-                "added_today": 0,
-                "attempts_today": 0,
-            }
-            for acc in state.get("accounts", []):
-                acc["added_today"] = 0
-                acc["attempts_today"] = 0
-
-    def _save_raw(self, payload: dict[str, Any]) -> None:
-        tmp = f"{self.state_path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, self.state_path)
-
-    def save(self) -> None:
-        self._rollover_day(self.data)
-        self._save_raw(self.data)
-
-    def is_owner(self, user_id: int) -> bool:
-        return int(user_id) == int(OWNER_ID)
-
-    def is_sudo(self, user_id: int) -> bool:
-        return self.is_owner(user_id) or int(user_id) in self.data["sudo_users"]
-
-    def register_user(self, user_id: int) -> bool:
-        uid = int(user_id)
-        if uid not in self.data["users"]:
-            self.data["users"].append(uid)
-            self.save()
-            return True
-        return False
-
-    def toggle_sudo(self, user_id: int) -> bool:
-        uid = int(user_id)
-        if uid in self.data["sudo_users"]:
-            self.data["sudo_users"].remove(uid)
-            self.save()
-            return False
-        self.data["sudo_users"].append(uid)
-        self.save()
-        return True
-
-    def add_account_record(self, phone: str, string_session: str | None = None, active: bool = True) -> dict[str, Any]:
-        acc_id = f"acc_{len(self.data['accounts']) + 1}_{secrets.token_hex(2)}"
-        record = {
-            "id": acc_id,
-            "phone": phone.strip(),
-            "string_session": string_session.strip() if string_session else None,
-            "active": active,
-            "added_today": 0,
-            "attempts_today": 0,
-        }
-        self.data["accounts"].append(record)
-        self.save()
-        return record
-
-    def add_target_link(self, link: str) -> bool:
-        cleaned = link.strip()
-        if cleaned and cleaned not in self.data["target_links"]:
-            self.data["target_links"].append(cleaned)
-            self.save()
-            return True
-        return False
-
-    def set_scraped_members(self, members: list[dict[str, Any]]) -> None:
-        self.data["scraped_members"] = members
-        self.save()
-
-    def create_redeem_code(self, code: str | None = None) -> str:
-        final_code = (code or f"NOVA-{secrets.token_hex(3).upper()}").strip()
-        self.data["redeem_codes"][final_code] = {"claimed_by": None}
-        self.save()
-        return final_code
-
-    def claim_redeem_code(self, code: str, user_id: int) -> tuple[bool, str]:
-        cleaned = code.strip()
-        entry = self.data["redeem_codes"].get(cleaned)
-        if not entry:
-            return False, "Invalid redeem code."
-        if entry["claimed_by"] is not None:
-            return False, "Code already claimed."
-        entry["claimed_by"] = int(user_id)
-        if int(user_id) not in self.data["sudo_users"]:
-            self.data["sudo_users"].append(int(user_id))
-        self.save()
-        return True, "Code redeemed! Access granted."
-
-    def record_add_outcome(self, account_id: str | None, added: int, attempted: int) -> None:
-        self._rollover_day(self.data)
-        self.data["daily_stats"]["added_today"] += added
-        self.data["daily_stats"]["attempts_today"] += attempted
-        if account_id:
-            for acc in self.data["accounts"]:
-                if acc["id"] == account_id:
-                    acc["added_today"] += added
-                    acc["attempts_today"] += attempted
-                    break
-        self.save()
-
-
-# ---------------- TELETHON ENGINE ---------------- #
-
-
-def _import_telethon():
-    from telethon import TelegramClient, errors
-    from telethon.sessions import StringSession
-    from telethon.tl.functions.channels import InviteToChannelRequest
-
-    return TelegramClient, errors, StringSession, InviteToChannelRequest
-
-
-def build_telethon_client(string_session: str):
-    if not API_ID or not API_HASH:
-        raise ValueError("API_ID and API_HASH must be configured in environment variables.")
-    TelegramClient, _, StringSession, _ = _import_telethon()
-    return TelegramClient(StringSession(string_session.strip()), API_ID, API_HASH)
-
-
-async def validate_string_session(string_session: str) -> tuple[bool, str]:
-    client = build_telethon_client(string_session)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return False, "Session is not authorized."
-        me = await client.get_me()
-        label = getattr(me, "username", None) or getattr(me, "phone", None) or str(getattr(me, "id", ""))
-        return True, label
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        await client.disconnect()
-
-
-async def scrape_group_members(
-    string_session: str,
-    source_group: str,
-    limit: int = 500,
-) -> list[dict[str, Any]]:
-    client = build_telethon_client(string_session)
-    collected: list[dict[str, Any]] = []
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise RuntimeError("Telethon session is not authorized.")
-        async for user in client.iter_participants(source_group.strip(), limit=limit):
-            if getattr(user, "bot", False) or getattr(user, "deleted", False):
-                continue
-            collected.append(
-                {
-                    "id": user.id,
-                    "access_hash": user.access_hash,
-                    "username": user.username,
-                    "first_name": user.first_name or "",
-                }
-            )
-        return collected
-    finally:
-        await client.disconnect()
-
-
-async def add_members_batch(
-    string_session: str,
-    target_group: str,
-    members: list[dict[str, Any]],
-    daily_limit: int = 50,
-    max_attempts: int = 120,
-    min_delay: float = 3.0,
-    max_delay: float = 5.0,
-    on_log: Callable[[str], Awaitable[None]] | None = None,
-) -> dict[str, int]:
-    _, errors, _, InviteToChannelRequest = _import_telethon()
-    client = build_telethon_client(string_session)
-    added = 0
-    attempts = 0
-    privacy_skipped = 0
-    flood_waits = 0
-    failed = 0
-
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise RuntimeError("Telethon session is not authorized.")
-
-        for item in members:
-            if added >= daily_limit or attempts >= max_attempts:
-                break
-
-            attempts += 1
-            try:
-                ref = item.get("username") or item.get("id")
-                entity = await client.get_input_entity(ref)
-                await client(InviteToChannelRequest(channel=target_group.strip(), users=[entity]))
-                added += 1
-                await asyncio.sleep(random.uniform(min_delay, max_delay))
-
-            except errors.UserPrivacyRestrictedError:
-                privacy_skipped += 1
-                await asyncio.sleep(1.0)
-
-            except errors.FloodWaitError as e:
-                flood_waits += 1
-                if on_log:
-                    await on_log(f"⚠️ FloodWait: {e.seconds}s wait on target <code>{target_group}</code>")
-                await asyncio.sleep(e.seconds + 2)
-
-            except Exception as exc:
-                failed += 1
-                if on_log:
-                    await on_log(f"❌ Add error ({item.get('id')}): {type(exc).__name__}")
-                await asyncio.sleep(min_delay)
-
-        return {
-            "added": added,
-            "attempts": attempts,
-            "privacy_skipped": privacy_skipped,
-            "flood_waits": flood_waits,
-            "failed": failed,
-        }
-    finally:
-        await client.disconnect()
-
-
-# ---------------- BOT HANDLERS ---------------- #
-
-storage = BotStorage()
-ADD_LOCK = asyncio.Lock()
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def get_active_account() -> dict[str, Any] | None:
@@ -395,7 +69,7 @@ def get_active_account() -> dict[str, Any] | None:
 async def send_log_text(bot, category: str, message: str) -> None:
     if not storage.data["settings"].get("logs_enabled", True) or not LOG_CHANNEL_ID:
         return
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    stamp = _now_utc()
     text = (
         f"<blockquote><b>📜 {sc('all logs')} | {sc(category)}</b>\n"
         f"🕒 <code>{stamp}</code>\n"
@@ -444,6 +118,10 @@ def build_start_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(f"🔍 {sc('scrape members')}", callback_data="menu_scrape"),
         ],
         [
+            InlineKeyboardButton(f"📊 {sc('live counters')}", callback_data="menu_stats"),
+            InlineKeyboardButton(f"📱 {sc('accounts')}", callback_data="op_accounts"),
+        ],
+        [
             InlineKeyboardButton(f"📖 {sc('guide')}", callback_data="menu_guide"),
             InlineKeyboardButton(f"🆘 {sc('help menu')}", callback_data="menu_help"),
         ],
@@ -465,43 +143,144 @@ def build_owner_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(f"➕ {sc('add account')}", callback_data="op_add_account"),
             ],
             [
+                InlineKeyboardButton(f"📊 {sc('live counters')}", callback_data="menu_stats"),
                 InlineKeyboardButton(f"🎯 {sc('target links')}", callback_data="op_targets"),
+            ],
+            [
                 InlineKeyboardButton(f"👥 {sc('bot users')}", callback_data="op_users"),
-            ],
-            [
                 InlineKeyboardButton(f"🎟️ {sc('redeem codes')}", callback_data="op_redeem"),
-                InlineKeyboardButton(f"📢 {sc('broadcast')}", callback_data="op_broadcast"),
             ],
             [
+                InlineKeyboardButton(f"📢 {sc('broadcast')}", callback_data="op_broadcast"),
                 InlineKeyboardButton(f"🔑 {sc('sudo users')}", callback_data="op_sudo"),
-                InlineKeyboardButton(f"⚙️ {sc('settings')}", callback_data="op_settings"),
             ],
-            [InlineKeyboardButton(f"⬅️ {sc('back to start')}", callback_data="back_start")],
+            [
+                InlineKeyboardButton(f"⚙️ {sc('settings')}", callback_data="op_settings"),
+                InlineKeyboardButton(f"⬅️ {sc('back to start')}", callback_data="back_start"),
+            ],
         ]
     )
 
 
 def format_start_caption(user) -> str:
     mention = f"<a href='tg://user?id={user.id}'>{user.first_name or 'User'}</a>"
-    active_acc = sum(1 for a in storage.data["accounts"] if a.get("active", True) and a.get("string_session"))
-    total_acc = len(storage.data["accounts"])
+    accs = storage.data["accounts"]
+    active_acc = sum(1 for a in accs if a.get("active", True) and a.get("string_session"))
+    total_acc = len(accs)
     settings = storage.data["settings"]
+    ds = storage.data["daily_stats"]
+    ts = storage.data["total_stats"]
     return (
         f"<blockquote><b>🤖 {sc('nova scraper & member adder')}</b>\n"
         f"👋 {sc('hello')} {mention}!\n\n"
-        f"⚡ {sc('scrape members & manage group invites with safe rate limits.')}\n"
-        f"📱 {sc('active sessions')}: <b>{active_acc} / {total_acc}</b>\n"
-        f"💾 {sc('scraped members')}: <b>{len(storage.data['scraped_members'])}</b>\n"
-        f"📊 {sc('daily limit')}: <b>{settings['daily_limit']}</b> | "
+        f"📱 {sc('logged-in accounts')}: <b>{active_acc} {sc('active')} / {total_acc} {sc('total')}</b>\n"
+        f"💾 {sc('scraped available')}: <b>{len(storage.data['scraped_members'])}</b>\n"
+        f"✅ {sc('today added')}: <b>{ds['added_today']} / {settings['daily_limit']}</b>\n"
+        f"🏆 {sc('total members added')}: <b>{ts['total_added']}</b>\n"
+        f"🔒 {sc('privacy skipped')}: <b>{ts['total_privacy_skipped']}</b>\n"
         f"⏱️ {sc('delay')}: <b>{settings['min_delay']}s–{settings['max_delay']}s</b>\n\n"
         f"👑 {sc('owner')}: {OWNER_USERNAME}</blockquote>"
     )
+
+
+def format_full_stats() -> str:
+    accs = storage.data["accounts"]
+    active_acc = sum(1 for a in accs if a.get("active", True) and a.get("string_session"))
+    total_acc = len(accs)
+    ds = storage.data["daily_stats"]
+    ts = storage.data["total_stats"]
+    s = storage.data["settings"]
+    rem = max(0, s["daily_limit"] - ds["added_today"])
+
+    return (
+        f"<blockquote><b>📊 {sc('complete live counters')}</b>\n\n"
+        f"<b>📱 {sc('accounts counter')}:</b>\n"
+        f"• {sc('total accounts')}: <b>{total_acc}</b>\n"
+        f"• {sc('active logged-in')}: <b>{active_acc}</b>\n"
+        f"• {sc('inactive / paused')}: <b>{total_acc - active_acc}</b>\n\n"
+        f"<b>📅 {sc('today counters')} ({ds['date']}):</b>\n"
+        f"• {sc('members added today')}: <b>{ds['added_today']} / {s['daily_limit']}</b>\n"
+        f"• {sc('remaining daily cap')}: <b>{rem}</b>\n"
+        f"• {sc('attempts today')}: <b>{ds['attempts_today']}</b>\n"
+        f"• {sc('privacy skipped today')}: <b>{ds['privacy_skipped_today']}</b>\n"
+        f"• {sc('failed today')}: <b>{ds['failed_today']}</b>\n\n"
+        f"<b>🏆 {sc('all-time counters')}:</b>\n"
+        f"• {sc('available scraped db')}: <b>{len(storage.data['scraped_members'])}</b>\n"
+        f"• {sc('total scraped ever')}: <b>{ts['total_scraped']}</b>\n"
+        f"• {sc('total members added')}: <b>{ts['total_added']}</b>\n"
+        f"• {sc('total attempts')}: <b>{ts['total_attempts']}</b>\n"
+        f"• {sc('total privacy skipped')}: <b>{ts['total_privacy_skipped']}</b>\n"
+        f"• {sc('total floodwaits')}: <b>{ts['total_flood_waits']}</b>\n"
+        f"• {sc('total failed')}: <b>{ts['total_failed']}</b>\n"
+        f"• {sc('bot users')}: <b>{len(storage.data['users'])}</b>\n\n"
+        f"<b>🕒 {sc('last activity')}:</b>\n"
+        f"• {sc('last scrape')}: <b>{ts['last_scrape_count']}</b> from <code>{ts['last_scrape_source']}</code> ({ts['last_scrape_time']})\n"
+        f"• {sc('last add')}: <b>{ts['last_add_count']}</b> to <code>{ts['last_add_target']}</code> ({ts['last_add_time']})</blockquote>"
+    )
+
+
+def format_accounts_report() -> tuple[str, InlineKeyboardMarkup]:
+    accs = storage.data["accounts"]
+    active_count = sum(1 for a in accs if a.get("active", True) and a.get("string_session"))
+    total_count = len(accs)
+
+    header = (
+        f"<blockquote><b>📱 {sc('logged-in accounts & counters')}</b>\n"
+        f"📊 {sc('summary')}: <b>{active_count} {sc('active')} / {total_count} {sc('total')}</b>\n\n"
+    )
+
+    if not accs:
+        body = f"<i>{sc('abhi koi account login nahi hai. /add_account se login karein.')}</i></blockquote>"
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(f"➕ {sc('add account')}", callback_data="op_add_account")],
+                [InlineKeyboardButton(f"⬅️ {sc('owner panel')}", callback_data="owner_panel")],
+            ]
+        )
+        return header + body, kb
+
+    blocks = []
+    buttons = []
+    for idx, acc in enumerate(accs, start=1):
+        has_sess = bool(acc.get("string_session"))
+        is_on = bool(acc.get("active", True)) and has_sess
+        status_icon = "🟢" if is_on else "🔴"
+        label = acc.get("label") or "No Username"
+        tg_uid = acc.get("tg_user_id") or "N/A"
+        logged_at = acc.get("logged_in_at") or "N/A"
+        blocks.append(
+            f"<b>{idx}. {status_icon} {acc['phone']}</b> ({label})\n"
+            f"   🆔 <code>{tg_uid}</code> | 🕒 <code>{logged_at}</code>\n"
+            f"   📈 {sc('today')}: <b>{acc.get('added_today', 0)}</b> {sc('added')} / <b>{acc.get('attempts_today', 0)}</b> {sc('tries')}\n"
+            f"   🏆 {sc('total')}: <b>{acc.get('total_added', 0)}</b> {sc('added')} | 🔒 <b>{acc.get('total_privacy_skipped', 0)}</b> {sc('privacy')}"
+        )
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"{'⏸️ Pause' if is_on else '▶️ Enable'} #{idx}",
+                    callback_data=f"acc_toggle:{acc['id']}",
+                ),
+                InlineKeyboardButton(
+                    f"🗑️ Delete #{idx}",
+                    callback_data=f"acc_del:{acc['id']}",
+                ),
+            ]
+        )
+
+    buttons.append([InlineKeyboardButton(f"➕ {sc('add account')}", callback_data="op_add_account")])
+    buttons.append([InlineKeyboardButton(f"⬅️ {sc('owner panel')}", callback_data="owner_panel")])
+
+    full_text = header + "\n\n".join(blocks) + "</blockquote>"
+    return full_text, InlineKeyboardMarkup(buttons)
 
 
 def format_help_menu() -> str:
     return (
         f"<blockquote><b>🆘 {sc('help menu')}</b>\n\n"
         f"🔹 /start — {sc('open main panel')}\n"
+        f"🔹 /add_account — {sc('login account via phone -> otp -> password')}\n"
+        f"🔹 /accounts — {sc('check logged-in accounts & per-account stats')}\n"
+        f"🔹 /stats — {sc('view complete live counters')}\n"
         f"🔹 /scrape — {sc('scrape members from source group')}\n"
         f"🔹 /add — {sc('add scraped members to target group')}\n"
         f"🔹 /guide — {sc('complete step-by-step guide')}\n"
@@ -516,30 +295,51 @@ def format_guide_text() -> str:
     return (
         f"<blockquote><b>📖 {sc('complete guide')}</b>\n\n"
         f"1️⃣ <b>{sc('channel join')}</b>: {sc('join our update channel first.')}\n"
-        f"2️⃣ <b>{sc('add session')}</b>: {sc('owner adds telethon string session via owner panel.')}\n"
-        f"3️⃣ <b>{sc('scrape & add')}</b>: {sc('scrape members first, then add to target group with limit')} "
+        f"2️⃣ <b>{sc('add account')}</b>: {sc('use /add_account and enter phone -> otp -> password to auto-save session.')}\n"
+        f"3️⃣ <b>{sc('check accounts & stats')}</b>: {sc('use /accounts & /stats to see logged-in accounts and member counters.')}\n"
+        f"4️⃣ <b>{sc('scrape & add')}</b>: {sc('scrape members first, then add to target group with limit')} "
         f"(<b>{settings['daily_limit']}</b>) {sc('and delay')} "
         f"(<b>{settings['min_delay']}s–{settings['max_delay']}s</b>).\n"
-        f"4️⃣ <b>{sc('privacy note')}</b>: {sc('privacy-restricted users cannot be force-added and are safely skipped.')}\n"
-        f"5️⃣ <b>{sc('logs')}</b>: {sc('start, add me, leave & all events go to the log channel.')}</blockquote>"
+        f"5️⃣ <b>{sc('privacy note')}</b>: {sc('privacy-restricted users cannot be force-added and are safely skipped.')}</blockquote>"
     )
 
 
 def format_owner_panel() -> str:
-    stats = storage.data["daily_stats"]
+    ds = storage.data["daily_stats"]
+    ts = storage.data["total_stats"]
     settings = storage.data["settings"]
-    active_acc = sum(1 for a in storage.data["accounts"] if a.get("active", True) and a.get("string_session"))
-    total_acc = len(storage.data["accounts"])
+    accs = storage.data["accounts"]
+    active_acc = sum(1 for a in accs if a.get("active", True) and a.get("string_session"))
+    total_acc = len(accs)
     return (
         f"<blockquote><b>👑 {sc('owner panel')}</b>\n\n"
-        f"📊 <b>{sc('quick stats')}</b>:\n"
+        f"📊 <b>{sc('quick counters')}</b>:\n"
         f"📱 {sc('accounts')}: <b>{active_acc} {sc('active')} / {total_acc} {sc('total')}</b>\n"
+        f"💾 {sc('scraped available')}: <b>{len(storage.data['scraped_members'])}</b>\n"
+        f"✅ {sc('today added')}: <b>{ds['added_today']} / {settings['daily_limit']}</b>\n"
+        f"🏆 {sc('total added ever')}: <b>{ts['total_added']}</b>\n"
+        f"🔒 {sc('total privacy skipped')}: <b>{ts['total_privacy_skipped']}</b>\n"
         f"🎯 {sc('target links')}: <b>{len(storage.data['target_links'])}</b>\n"
-        f"💾 {sc('scraped members')}: <b>{len(storage.data['scraped_members'])}</b>\n"
         f"👤 {sc('bot users')}: <b>{len(storage.data['users'])}</b>\n"
-        f"📈 {sc('today added / attempts')}: <b>{stats['added_today']} / {stats['attempts_today']}</b>\n"
         f"⚙️ {sc('limit / delay')}: <b>{settings['daily_limit']} / {settings['min_delay']}s–{settings['max_delay']}s</b>\n\n"
         f"👇 <i>{sc('manage options')}:</i></blockquote>"
+    )
+
+
+async def start_add_account_prompt(message, user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not API_ID or not API_HASH:
+        await message.reply_text(
+            f"<blockquote>❌ {sc('set api_id and api_hash in environment variables first.')}</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    old = LOGIN_SESSIONS.pop(user_id, None)
+    await cancel_login_session(old)
+    context.user_data["awaiting"] = "login_phone"
+    await message.reply_text(
+        f"<blockquote>📱 <b>{sc('add account')} (1/3)</b>\n"
+        f"{sc('send phone number with country code (e.g. +919876543210):')}</blockquote>",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -598,6 +398,43 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         photo=START_IMG_URL,
         caption=format_start_caption(user),
         reply_markup=build_start_keyboard(user.id),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not update.message:
+        return
+    if not user or not storage.is_sudo(user.id):
+        await update.message.reply_text(f"<blockquote>⛔ {sc('owner / sudo access only.')}</blockquote>", parse_mode=ParseMode.HTML)
+        return
+    await start_add_account_prompt(update.message, user.id, context)
+
+
+async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not update.message:
+        return
+    if not user or not storage.is_sudo(user.id):
+        await update.message.reply_text(f"<blockquote>⛔ {sc('owner / sudo access only.')}</blockquote>", parse_mode=ParseMode.HTML)
+        return
+    text, kb = format_accounts_report()
+    await update.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not update.message:
+        return
+    if not user or not storage.is_sudo(user.id):
+        await update.message.reply_text(f"<blockquote>⛔ {sc('owner / sudo access only.')}</blockquote>", parse_mode=ParseMode.HTML)
+        return
+    await update.message.reply_text(
+        format_full_stats(),
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton(f"🔄 {sc('refresh stats')}", callback_data="menu_stats")]]
+        ),
         parse_mode=ParseMode.HTML,
     )
 
@@ -739,34 +576,40 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             reply_markup=build_start_keyboard(user.id),
             parse_mode=ParseMode.HTML,
         )
+    elif not storage.is_sudo(user.id):
+        await query.message.reply_text(f"<blockquote>⛔ {sc('owner / sudo access only.')}</blockquote>", parse_mode=ParseMode.HTML)
+    elif data == "menu_stats":
+        await query.message.reply_text(
+            format_full_stats(),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"🔄 {sc('refresh stats')}", callback_data="menu_stats")],
+                    [InlineKeyboardButton(f"⬅️ {sc('owner panel')}", callback_data="owner_panel")],
+                ]
+            ),
+            parse_mode=ParseMode.HTML,
+        )
     elif data == "owner_panel":
-        if not storage.is_sudo(user.id):
-            await query.message.reply_text(f"<blockquote>⛔ {sc('access denied.')}</blockquote>", parse_mode=ParseMode.HTML)
-            return
         await query.message.reply_text(
             format_owner_panel(),
             reply_markup=build_owner_keyboard(),
             parse_mode=ParseMode.HTML,
         )
-    elif not storage.is_sudo(user.id):
-        await query.message.reply_text(f"<blockquote>⛔ {sc('owner / sudo access only.')}</blockquote>", parse_mode=ParseMode.HTML)
     elif data == "op_accounts":
-        accs = storage.data["accounts"]
-        lines = [
-            f"{'🟢' if a.get('string_session') else '🟡'} <code>{a['phone']}</code> — "
-            f"{sc('added')}: <b>{a.get('added_today', 0)}</b>"
-            for a in accs
-        ] or [f"<i>{sc('no accounts added yet.')}</i>"]
-        await query.message.reply_text(
-            f"<blockquote><b>📱 {sc('accounts')}</b>\n" + "\n".join(lines) + "</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
+        text, kb = format_accounts_report()
+        await query.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data.startswith("acc_toggle:"):
+        acc_id = data.split(":", 1)[1]
+        storage.toggle_account_active(acc_id)
+        text, kb = format_accounts_report()
+        await query.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data.startswith("acc_del:"):
+        acc_id = data.split(":", 1)[1]
+        storage.delete_account(acc_id)
+        text, kb = format_accounts_report()
+        await query.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     elif data == "op_add_account":
-        context.user_data["awaiting"] = "add_account_phone"
-        await query.message.reply_text(
-            f"<blockquote>📱 {sc('step 1/2: send phone number (e.g. +919876543210):')}</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
+        await start_add_account_prompt(query.message, user.id, context)
     elif data == "op_targets":
         context.user_data["awaiting"] = "add_target_link"
         existing = "\n".join(f"• <code>{x}</code>" for x in storage.data["target_links"]) or f"<i>{sc('none')}</i>"
@@ -834,7 +677,7 @@ async def _run_add_job(bot, user_id: int, target_group: str) -> None:
         if not acc or not acc.get("string_session"):
             await bot.send_message(
                 chat_id=user_id,
-                text=f"<blockquote>❌ {sc('no active telethon string session found. add an account in owner panel.')}</blockquote>",
+                text=f"<blockquote>❌ {sc('no active session found. run /add_account first.')}</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -861,7 +704,7 @@ async def _run_add_job(bot, user_id: int, target_group: str) -> None:
             text=(
                 f"<blockquote>🚀 <b>{sc('starting member add job')}</b>\n"
                 f"🎯 {sc('target')}: <code>{target_group}</code>\n"
-                f"📱 {sc('account')}: <code>{acc['phone']}</code>\n"
+                f"📱 {sc('account')}: <code>{acc['phone']}</code> ({acc.get('label', '')})\n"
                 f"📊 {sc('remaining daily cap')}: <b>{remaining_daily}</b></blockquote>"
             ),
             parse_mode=ParseMode.HTML,
@@ -883,17 +726,24 @@ async def _run_add_job(bot, user_id: int, target_group: str) -> None:
 
         storage.record_add_outcome(
             account_id=acc["id"],
+            target_group=target_group,
             added=result["added"],
             attempted=result["attempts"],
+            privacy_skipped=result["privacy_skipped"],
+            flood_waits=result["flood_waits"],
+            failed=result["failed"],
         )
 
+        ts = storage.data["total_stats"]
         summary = (
             f"<blockquote><b>📊 {sc('add job completed')}</b>\n"
             f"🎯 {sc('target')}: <code>{target_group}</code>\n"
-            f"✅ {sc('added')}: <b>{result['added']}</b>\n"
+            f"📱 {sc('account')}: <code>{acc['phone']}</code>\n"
+            f"✅ {sc('added in this run')}: <b>{result['added']}</b>\n"
             f"🔒 {sc('privacy skipped')}: <b>{result['privacy_skipped']}</b>\n"
             f"⏳ {sc('flood waits')}: <b>{result['flood_waits']}</b>\n"
-            f"❌ {sc('other failed')}: <b>{result['failed']}</b></blockquote>"
+            f"❌ {sc('other failed')}: <b>{result['failed']}</b>\n\n"
+            f"🏆 <b>{sc('total added ever')}: {ts['total_added']}</b></blockquote>"
         )
         await bot.send_message(chat_id=user_id, text=summary, parse_mode=ParseMode.HTML)
         await send_log_text(bot, "all", f"👤 <code>{user_id}</code>\n{summary}")
@@ -922,7 +772,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         acc = get_active_account()
         if not API_ID or not API_HASH or not acc or not acc.get("string_session"):
             await update.message.reply_text(
-                f"<blockquote>❌ {sc('configure api_id, api_hash & an account string session first.')}</blockquote>",
+                f"<blockquote>❌ {sc('configure api_id, api_hash & login an account first.')}</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -932,9 +782,10 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         try:
             scraped = await scrape_group_members(acc["string_session"], text, limit=500)
-            storage.set_scraped_members(scraped)
+            storage.set_scraped_members(scraped, source_group=text)
             await update.message.reply_text(
-                f"<blockquote>✅ {sc('scraped')} <b>{len(scraped)}</b> {sc('members and saved to storage.')}</blockquote>",
+                f"<blockquote>✅ {sc('scraped')} <b>{len(scraped)}</b> {sc('members and saved to database.')}\n"
+                f"🏆 {sc('total scraped ever')}: <b>{storage.data['total_stats']['total_scraped']}</b></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             await send_log(context, "all", f"🔍 <b>{sc('scraped members')}</b>: <b>{len(scraped)}</b> from <code>{text}</code>")
@@ -945,37 +796,98 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         return
 
-    if awaiting == "add_account_phone":
-        context.user_data["pending_phone"] = text
-        context.user_data["awaiting"] = "add_account_session"
+    if awaiting == "login_phone":
         await update.message.reply_text(
-            f"<blockquote>🔑 {sc('step 2/2: send telethon string session for')} <code>{text}</code>:</blockquote>",
+            f"<blockquote>📨 {sc('sending otp to')} <code>{text}</code>...</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        ok, info, session_state = await send_login_otp(text)
+        if not ok or not session_state:
+            await update.message.reply_text(
+                f"<blockquote>❌ {sc('otp send failed')}: <code>{info}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        LOGIN_SESSIONS[user_id] = session_state
+        context.user_data["awaiting"] = "login_otp"
+        await update.message.reply_text(
+            f"<blockquote>🔑 <b>{sc('step 2/3: otp sent')}</b>\n"
+            f"{sc('send the otp code you received on telegram:')}</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    if awaiting == "add_account_session":
-        phone = context.user_data.pop("pending_phone", "unknown")
-        if not API_ID or not API_HASH:
-            storage.add_account_record(phone=phone, string_session=text, active=True)
+    if awaiting == "login_otp":
+        session_state = LOGIN_SESSIONS.get(user_id)
+        if not session_state:
             await update.message.reply_text(
-                f"<blockquote>⚠️ {sc('saved session without live check (set api_id & api_hash to validate).')}</blockquote>",
+                f"<blockquote>❌ {sc('login session expired. run /add_account again.')}</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
-        ok, info = await validate_string_session(text)
-        if not ok:
+        status, info, string_session, tg_uid = await submit_login_otp(session_state, text)
+        if status == "need_password":
+            context.user_data["awaiting"] = "login_password"
             await update.message.reply_text(
-                f"<blockquote>❌ {sc('invalid session')}: <code>{info}</code></blockquote>",
+                f"<blockquote>🔐 <b>{sc('step 3/3: 2fa password required')}</b>\n"
+                f"{sc('send your telegram account password:')}</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
-        acc = storage.add_account_record(phone=phone, string_session=text, active=True)
+        LOGIN_SESSIONS.pop(user_id, None)
+        if status != "done" or not string_session:
+            await update.message.reply_text(
+                f"<blockquote>❌ {sc('login failed')}: <code>{info}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        storage.add_account_record(
+            phone=session_state["phone"],
+            string_session=string_session,
+            active=True,
+            account_label=info,
+            tg_user_id=tg_uid,
+        )
+        total_accs = len(storage.data["accounts"])
         await update.message.reply_text(
-            f"<blockquote>✅ {sc('session verified & saved')} (<code>{info}</code>) — <code>{acc['id']}</code></blockquote>",
+            f"<blockquote>✅ <b>{sc('account logged in & saved')}</b>\n"
+            f"📱 <code>{session_state['phone']}</code> ({info})\n"
+            f"🆔 <code>{tg_uid}</code> | {sc('total accounts')}: <b>{total_accs}</b></blockquote>",
             parse_mode=ParseMode.HTML,
         )
-        await send_log(context, "all", f"📱 <b>{sc('account added')}</b>: <code>{phone}</code> ({info})")
+        await send_log(context, "all", f"📱 <b>{sc('account added')}</b>: <code>{session_state['phone']}</code> ({info})")
+        return
+
+    if awaiting == "login_password":
+        session_state = LOGIN_SESSIONS.pop(user_id, None)
+        if not session_state:
+            await update.message.reply_text(
+                f"<blockquote>❌ {sc('login session expired. run /add_account again.')}</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        ok, info, string_session, tg_uid = await submit_login_password(session_state, text)
+        if not ok or not string_session:
+            await update.message.reply_text(
+                f"<blockquote>❌ {sc('2fa login failed')}: <code>{info}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        storage.add_account_record(
+            phone=session_state["phone"],
+            string_session=string_session,
+            active=True,
+            account_label=info,
+            tg_user_id=tg_uid,
+        )
+        total_accs = len(storage.data["accounts"])
+        await update.message.reply_text(
+            f"<blockquote>✅ <b>{sc('account logged in & saved')}</b>\n"
+            f"📱 <code>{session_state['phone']}</code> ({info})\n"
+            f"🆔 <code>{tg_uid}</code> | {sc('total accounts')}: <b>{total_accs}</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        await send_log(context, "all", f"📱 <b>{sc('account added')}</b>: <code>{session_state['phone']}</code> ({info})")
         return
 
     if awaiting == "add_target_link":
@@ -1030,6 +942,9 @@ def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("add_account", cmd_add_account))
+    app.add_handler(CommandHandler("accounts", cmd_accounts))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("guide", cmd_guide))
     app.add_handler(CommandHandler("scrape", cmd_scrape))
@@ -1042,7 +957,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_input))
 
     try:
-        print(f"[POLLING] Starting {BOT_USERNAME} ({BOT_LINK})...", flush=True)
+        logger.info("Starting %s (%s)...", BOT_USERNAME, BOT_LINK)
         app.run_polling(allowed_updates=Update.ALL_TYPES)
     finally:
         health_server.shutdown()
