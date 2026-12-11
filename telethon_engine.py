@@ -130,8 +130,8 @@ async def add_members_batch(
     members: list[dict[str, Any]],
     daily_limit: int = 50,
     max_attempts: int = 120,
-    min_delay: float = 3.0,
-    max_delay: float = 5.0,
+    min_delay: float = 2.5,
+    max_delay: float = 4.5,
     on_log: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, int]:
     client = build_telethon_client(string_session)
