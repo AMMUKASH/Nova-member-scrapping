@@ -9,26 +9,92 @@ from telethon.tl.functions.channels import InviteToChannelRequest
 from config import API_HASH, API_ID
 
 
-def build_telethon_client(session_name: str, string_session: str | None = None) -> TelegramClient:
+def build_telethon_client(string_session: str = "") -> TelegramClient:
     if not API_ID or not API_HASH:
-        raise ValueError("API_ID and API_HASH must be set in environment variables.")
-    session_obj = StringSession(string_session.strip()) if string_session else session_name
-    return TelegramClient(session_obj, API_ID, API_HASH)
+        raise ValueError("API_ID and API_HASH must be configured in environment variables.")
+    return TelegramClient(StringSession(string_session.strip()), API_ID, API_HASH)
 
 
-async def validate_string_session(string_session: str) -> tuple[bool, str]:
-    client = build_telethon_client("validate_tmp", string_session=string_session)
+def _extract_me_details(me: Any) -> tuple[str, int | None]:
+    uname = getattr(me, "username", None)
+    fname = getattr(me, "first_name", "") or ""
+    uid = getattr(me, "id", None)
+    if uname:
+        label = f"@{uname}"
+    elif fname:
+        label = fname
+    else:
+        label = str(uid or "User")
+    return label, uid
+
+
+async def send_login_otp(phone: str) -> tuple[bool, str, dict[str, Any] | None]:
+    client = build_telethon_client("")
     try:
         await client.connect()
-        if not await client.is_user_authorized():
-            return False, "Session is not authorized."
-        me = await client.get_me()
-        label = getattr(me, "username", None) or getattr(me, "phone", None) or str(getattr(me, "id", ""))
-        return True, label
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
+        sent = await client.send_code_request(phone.strip())
+        return True, "OTP sent.", {
+            "client": client,
+            "phone": phone.strip(),
+            "phone_code_hash": sent.phone_code_hash,
+        }
+    except errors.FloodWaitError as e:
         await client.disconnect()
+        return False, f"FloodWait: wait {e.seconds}s", None
+    except Exception as exc:
+        await client.disconnect()
+        return False, f"{type(exc).__name__}: {exc}", None
+
+
+async def submit_login_otp(
+    session_state: dict[str, Any],
+    code_raw: str,
+) -> tuple[str, str, str | None, int | None]:
+    client = session_state["client"]
+    phone = session_state["phone"]
+    phone_code_hash = session_state["phone_code_hash"]
+    code = code_raw.replace(" ", "").strip()
+
+    try:
+        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+        me = await client.get_me()
+        label, uid = _extract_me_details(me)
+        string_session = client.session.save()
+        await client.disconnect()
+        return "done", label, string_session, uid
+    except errors.SessionPasswordNeededError:
+        return "need_password", "2FA password required.", None, None
+    except Exception as exc:
+        await client.disconnect()
+        return "error", f"{type(exc).__name__}: {exc}", None, None
+
+
+async def submit_login_password(
+    session_state: dict[str, Any],
+    password: str,
+) -> tuple[bool, str, str | None, int | None]:
+    client = session_state["client"]
+    try:
+        await client.sign_in(password=password)
+        me = await client.get_me()
+        label, uid = _extract_me_details(me)
+        string_session = client.session.save()
+        await client.disconnect()
+        return True, label, string_session, uid
+    except Exception as exc:
+        await client.disconnect()
+        return False, f"{type(exc).__name__}: {exc}", None, None
+
+
+async def cancel_login_session(session_state: dict[str, Any] | None) -> None:
+    if not session_state:
+        return
+    client = session_state.get("client")
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
 
 async def scrape_group_members(
@@ -36,10 +102,7 @@ async def scrape_group_members(
     source_group: str,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
-    """
-    Scrape non-bot, non-deleted members from a source group/channel using a StringSession.
-    """
-    client = build_telethon_client("scraper_session", string_session=string_session)
+    client = build_telethon_client(string_session)
     collected: list[dict[str, Any]] = []
     try:
         await client.connect()
@@ -71,11 +134,7 @@ async def add_members_batch(
     max_delay: float = 5.0,
     on_log: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, int]:
-    """
-    Adds members into target_group with randomized delay and error handling.
-    Privacy-restricted users (UserPrivacyRestrictedError) are skipped safely.
-    """
-    client = build_telethon_client("adder_session", string_session=string_session)
+    client = build_telethon_client(string_session)
     added = 0
     attempts = 0
     privacy_skipped = 0
