@@ -1,31 +1,27 @@
 {
-  "name": "NovaSrpBot",
-  "description": "Telegram Scraper & Member Adder Bot with Owner Panel, Guide, FSB & Log Channel",
-  "repository": "https://t.me/NovaBot_Update",
+  "name": "Nova Member Scrapping",
+  "description": "Modular Telegram member scraper and adder bot with phone/OTP/2FA login and live counters.",
+  "repository": "https://github.com/AMMUKASH/Nova-member-scrapping",
   "keywords": ["telegram", "bot", "telethon", "python"],
   "env": {
     "BOT_TOKEN": {
-      "description": "Telegram Bot Token from @BotFather",
-      "value": "9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg"
-    },
-    "OWNER_ID": {
-      "description": "Bot Owner Telegram User ID",
-      "value": "8724182918"
-    },
-    "LOG_CHANNEL_ID": {
-      "description": "Private Log Channel ID for start, add me, leave & all logs",
-      "value": "-1003941797782"
-    },
-    "START_IMG_URL": {
-      "description": "Start banner image URL",
-      "value": "https://files.catbox.moe/yu0yhe.jpg"
+      "description": "Bot token from @BotFather",
+      "required": true
     },
     "API_ID": {
-      "description": "My.telegram.org API ID for Telethon sessions",
-      "required": false
+      "description": "Telegram API ID from my.telegram.org",
+      "required": true
     },
     "API_HASH": {
-      "description": "My.telegram.org API Hash for Telethon sessions",
+      "description": "Telegram API Hash from my.telegram.org",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Numeric Telegram user ID of the bot owner",
+      "required": true
+    },
+    "LOG_CHANNEL_ID": {
+      "description": "Log channel or group ID (e.g. -100...)",
       "required": false
     }
   }
