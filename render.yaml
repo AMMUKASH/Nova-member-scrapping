@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: novasrpbot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: BOT_TOKEN
+        value: 9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg
+      - key: OWNER_ID
+        value: "8724182918"
+      - key: LOG_CHANNEL_ID
+        value: "-1003941797782"
+      - key: START_IMG_URL
+        value: https://files.catbox.moe/yu0yhe.jpg
+      - key: PORT
+        value: "10000"
+      - key: HEALTH_URL
+        sync: false
+
+  - type: cron
+    name: novasrpbot-cron
+    runtime: python
+    schedule: "*/10 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python cron_ping.py
+    envVars:
+      - key: BOT_TOKEN
+        value: 9241650883:AAFnYLtpjShGH7Bu0IbAkci4zP8oN8fhIqg
+      - key: LOG_CHANNEL_ID
+        value: "-1003941797782"
+      - key: HEALTH_URL
+        sync: false
