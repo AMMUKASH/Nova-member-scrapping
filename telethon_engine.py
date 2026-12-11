@@ -1,12 +1,16 @@
 import asyncio
 import random
+import re
 from typing import Any, Awaitable, Callable
 
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import InviteToChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
 
 from config import API_HASH, API_ID
+
+_INVITE_RE = re.compile(r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)")
 
 
 def build_telethon_client(string_session: str = "") -> TelegramClient:
@@ -26,6 +30,20 @@ def _extract_me_details(me: Any) -> tuple[str, int | None]:
     else:
         label = str(uid or "User")
     return label, uid
+
+
+async def _resolve_chat_entity(client: TelegramClient, chat_ref: str) -> Any:
+    cleaned = chat_ref.strip()
+    match = _INVITE_RE.search(cleaned)
+    if match:
+        invite_hash = match.group(1)
+        try:
+            updates = await client(ImportChatInviteRequest(invite_hash))
+            if getattr(updates, "chats", None):
+                return updates.chats[0]
+        except errors.UserAlreadyParticipantError:
+            pass
+    return await client.get_entity(cleaned)
 
 
 async def send_login_otp(phone: str) -> tuple[bool, str, dict[str, Any] | None]:
@@ -108,7 +126,8 @@ async def scrape_group_members(
         await client.connect()
         if not await client.is_user_authorized():
             raise RuntimeError("Telethon session is not authorized.")
-        async for user in client.iter_participants(source_group.strip(), limit=limit):
+        entity = await _resolve_chat_entity(client, source_group)
+        async for user in client.iter_participants(entity, limit=limit):
             if getattr(user, "bot", False) or getattr(user, "deleted", False):
                 continue
             collected.append(
@@ -146,6 +165,8 @@ async def add_members_batch(
         if not await client.is_user_authorized():
             raise RuntimeError("Telethon session is not authorized.")
 
+        target_entity = await _resolve_chat_entity(client, target_group)
+
         for item in members:
             if added >= daily_limit or attempts >= max_attempts:
                 break
@@ -153,8 +174,8 @@ async def add_members_batch(
             attempts += 1
             try:
                 ref = item.get("username") or item.get("id")
-                entity = await client.get_input_entity(ref)
-                await client(InviteToChannelRequest(channel=target_group.strip(), users=[entity]))
+                user_entity = await client.get_input_entity(ref)
+                await client(InviteToChannelRequest(channel=target_entity, users=[user_entity]))
                 added += 1
                 await asyncio.sleep(random.uniform(min_delay, max_delay))
 
@@ -171,7 +192,9 @@ async def add_members_batch(
             except Exception as exc:
                 failed += 1
                 if on_log:
-                    await on_log(f"❌ Add error ({item.get('id')}): {type(exc).__name__}")
+                    await on_log(
+                        f"❌ Add error ({item.get('id')}): <code>{type(exc).__name__}: {exc}</code>"
+                    )
                 await asyncio.sleep(min_delay)
 
         return {
